@@ -506,10 +506,14 @@ async function alreadyGot(env, chatId, tag) {
   return (await env.KV.get(`got:${chatId}`)) === tag;
 }
 
-async function sendApkDocument(token, chatId, apk, fileId) {
-  let sent = await tg(token, "sendDocument", { chat_id: chatId, document: fileId || apk.url });
+async function sendApkDocument(token, chatId, apk, fileId, caption) {
+  const body = { chat_id: chatId, document: fileId || apk.url };
+  if (caption) body.caption = caption;
+  let sent = await tg(token, "sendDocument", body);
   if (!sent?.ok && fileId) {
-    sent = await tg(token, "sendDocument", { chat_id: chatId, document: apk.url });
+    const retry = { chat_id: chatId, document: apk.url };
+    if (caption) retry.caption = caption;
+    sent = await tg(token, "sendDocument", retry);
   }
   if (!sent?.ok) {
     const fileRes = await fetch(apk.url, { redirect: "follow" });
@@ -520,6 +524,7 @@ async function sendApkDocument(token, chatId, apk, fileId) {
     const form = new FormData();
     form.append("chat_id", String(chatId));
     form.append("document", await fileRes.blob(), apk.name);
+    if (caption) form.append("caption", caption);
     sent = await (await fetch(`https://api.telegram.org/bot${token}/sendDocument`, { method: "POST", body: form })).json();
     if (!sent?.ok) console.error(JSON.stringify({ apkUpload: sent, chatId }));
   }
@@ -533,16 +538,26 @@ function channelLink(messageId) {
   return messageId ? `https://t.me/${id}/${messageId}` : `https://t.me/${id}`;
 }
 
-async function sendChannelNews(token, chatId, lang, messageId, extra) {
-  if (messageId) {
-    const copied = await tg(token, "copyMessage", {chat_id: chatId, from_chat_id: channelId(), message_id: messageId});
-    if (copied?.ok) return {ok: true, copied: true};
+async function sendChannelNews(token, chatId, lang, messageId, fileId, caption, env) {
+  const stored = env?.KV ? Number(await env.KV.get(`dm_msg:${chatId}`)) || 0 : 0;
+  if (stored && fileId) {
+    const media = {type: "document", media: fileId};
+    if (caption) media.caption = caption;
+    const edited = await tg(token, "editMessageMedia", {chat_id: chatId, message_id: stored, media});
+    if (edited?.ok) return {ok: true, copied: false, messageId: stored};
   }
-  const text = `${extra ? `${extra}\n\n` : ""}${t(lang, "newsLink", {link: channelLink(messageId)})}`;
-  const body = {chat_id: chatId, text};
-  if (extra && /<code>/.test(extra)) body.parse_mode = "HTML";
-  const sent = await tg(token, "sendMessage", body);
-  return {...sent, copied: false};
+  if (messageId) {
+    const body = {chat_id: chatId, from_chat_id: channelId(), message_id: messageId};
+    if (caption) body.caption = caption;
+    const copied = await tg(token, "copyMessage", body);
+    if (copied?.ok) {
+      if (env?.KV && copied.result?.message_id) await env.KV.put(`dm_msg:${chatId}`, String(copied.result.message_id));
+      return {ok: true, copied: true, messageId: copied.result?.message_id || 0};
+    }
+  }
+  const text = `${caption ? `${caption}\n\n` : ""}${t(lang, "newsLink", {link: channelLink(messageId)})}`;
+  const sent = await tg(token, "sendMessage", {chat_id: chatId, text});
+  return {...sent, copied: false, messageId: sent?.result?.message_id || 0};
 }
 
 async function deliverNews(token, chatId, messageId, caption, lang, env) {
@@ -550,17 +565,21 @@ async function deliverNews(token, chatId, messageId, caption, lang, env) {
   if (messageId) await edit(token, chatId, messageId, t(lang, "sending"), []);
   const tag = env?.KV ? await env.KV.get("last_channel_tag") : "";
   const channelMessageId = tag ? Number(await env.KV.get(`channel_msg:${tag}`)) || 0 : 0;
-  const out = await sendChannelNews(token, chatId, lang, channelMessageId, caption);
+  const channelFileId = tag ? await env.KV.get(`channel_file:${tag}`) : null;
+  const out = await sendChannelNews(token, chatId, lang, channelMessageId, channelFileId, caption, env);
   if (!out?.ok) return;
-  if (out.copied && messageId) {
-    const html = /<code>/.test(caption || "");
-    await edit(token, chatId, messageId, caption, [], html ? "HTML" : undefined);
+  if (messageId) {
+    if (out.copied) await tg(token, "deleteMessage", {chat_id: chatId, message_id: messageId});
+    else {
+      const html = /<code>/.test(caption || "");
+      await edit(token, chatId, messageId, caption, [], html ? "HTML" : undefined);
+    }
   }
   if (env) await trackDownload(env, tag || "");
   if (env && tag) await markGot(env, chatId, tag);
 }
 
-async function notifySubsNews(env, messageId) {
+async function notifySubsNews(env, messageId, fileId, rel) {
   const keys = await listSubs(env);
   let ok = 0;
   let fail = 0;
@@ -570,7 +589,8 @@ async function notifySubsNews(env, messageId) {
     try {
       if (messageId && (await env.KV.get(`news:${chatId}`)) === String(messageId)) {skipped += 1; continue;}
       const lang = (await env.KV.get(key.name)) || config.defaultLang;
-      const out = await sendChannelNews(env.BOT_TOKEN, chatId, lang, messageId, "");
+      const caption = rel ? formatChangelog(lang, rel) || t(lang, "updateTitle", {version: rel.tag_name}) : "";
+      const out = await sendChannelNews(env.BOT_TOKEN, chatId, lang, messageId, fileId, caption, env);
       if (out?.ok) {
         ok += 1;
         if (messageId) await env.KV.put(`news:${chatId}`, String(messageId));
@@ -589,7 +609,7 @@ async function onChannelPost(post, token, env) {
   const key = `channel_seen:${messageId}`;
   if (await env.KV.get(key)) return;
   await env.KV.put(key, "1", {expirationTtl: 60 * 60 * 24 * 30});
-  const out = await notifySubsNews(env, messageId);
+  const out = await notifySubsNews(env, messageId, "", null);
   console.log(JSON.stringify({channelPost: messageId, ...out}));
 }
 
@@ -637,13 +657,13 @@ async function postReleaseToChannel(token, rel, apk, fileId, env) {
   let nextFileId = fileId || null;
   for (const chatId of targets) {
     try {
-      await tg(token, "sendMessage", { chat_id: chatId, text });
-      const sent = await sendApkDocument(token, chatId, apk, nextFileId);
+      const sent = await sendApkDocument(token, chatId, apk, nextFileId, text);
       last = sent;
       if (sent?.ok) {
         used = chatId;
         if (sent.result?.document?.file_id) nextFileId = sent.result.document.file_id;
         if (sent.result?.message_id && env?.KV) await env.KV.put(`channel_msg:${apk.tag}`, String(sent.result.message_id));
+        if (sent.result?.document?.file_id && env?.KV) await env.KV.put(`channel_file:${apk.tag}`, sent.result.document.file_id);
         break;
       }
       console.error(JSON.stringify({ channelSend: sent, chatId }));
@@ -687,7 +707,8 @@ async function checkNewRelease(env) {
     else console.error(JSON.stringify({ channelNotify: channel }));
   }
   const channelMessageId = channel?.messageId || Number(await env.KV.get(`channel_msg:${rel.tag_name}`)) || 0;
-  const news = channelMessageId ? await notifySubsNews(env, channelMessageId) : {ok: 0, fail: 0, skipped: 0, subs: 0};
+  const channelFileId = await env.KV.get(`channel_file:${rel.tag_name}`);
+  const news = channelMessageId ? await notifySubsNews(env, channelMessageId, channelFileId, rel) : {ok: 0, fail: 0, skipped: 0, subs: 0};
   if (news.ok > 0 || news.skipped > 0 || channel?.ok || lastChannel === rel.tag_name) await env.KV.put("last_tag", rel.tag_name);
   else console.error(JSON.stringify({ notifyFailed: true, tag: rel.tag_name, subs: news.subs, fail: news.fail }));
   console.log(JSON.stringify({ notified: true, tag: rel.tag_name, channel: !!channel?.ok, messageId: channelMessageId, subs: news.subs, ok: news.ok, fail: news.fail, skipped: news.skipped }));
