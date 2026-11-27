@@ -538,6 +538,12 @@ function channelLink(messageId) {
   return messageId ? `https://t.me/${id}/${messageId}` : `https://t.me/${id}`;
 }
 
+async function pinnedChannelPost(token) {
+  const r = await tg(token, "getChat", {chat_id: channelId()});
+  const m = r?.result?.pinned_message;
+  return {messageId: Number(m?.message_id) || 0, fileId: String(m?.document?.file_id || "")};
+}
+
 async function sendChannelNews(token, chatId, lang, messageId, fileId, caption, env) {
   const stored = env?.KV ? Number(await env.KV.get(`dm_msg:${chatId}`)) || 0 : 0;
   if (stored && fileId) {
@@ -564,17 +570,16 @@ async function deliverNews(token, chatId, messageId, caption, lang, env) {
   if (env) await rememberSub(env, chatId, lang);
   if (messageId) await edit(token, chatId, messageId, t(lang, "sending"), []);
   const tag = env?.KV ? await env.KV.get("last_channel_tag") : "";
-  const channelMessageId = tag ? Number(await env.KV.get(`channel_msg:${tag}`)) || 0 : 0;
-  const channelFileId = tag ? await env.KV.get(`channel_file:${tag}`) : null;
+  let channelMessageId = tag ? Number(await env.KV.get(`channel_msg:${tag}`)) || 0 : 0;
+  let channelFileId = tag ? await env.KV.get(`channel_file:${tag}`) : null;
+  if (!channelMessageId) {
+    const pinned = await pinnedChannelPost(token);
+    channelMessageId = pinned.messageId;
+    if (!channelFileId) channelFileId = pinned.fileId;
+  }
   const out = await sendChannelNews(token, chatId, lang, channelMessageId, channelFileId, caption, env);
   if (!out?.ok) return;
-  if (messageId) {
-    if (out.copied) await tg(token, "deleteMessage", {chat_id: chatId, message_id: messageId});
-    else {
-      const html = /<code>/.test(caption || "");
-      await edit(token, chatId, messageId, caption, [], html ? "HTML" : undefined);
-    }
-  }
+  if (messageId) await tg(token, "deleteMessage", {chat_id: chatId, message_id: messageId});
   if (env) await trackDownload(env, tag || "");
   if (env && tag) await markGot(env, chatId, tag);
 }
@@ -706,8 +711,13 @@ async function checkNewRelease(env) {
     if (channel.ok) await env.KV.put("last_channel_tag", rel.tag_name);
     else console.error(JSON.stringify({ channelNotify: channel }));
   }
-  const channelMessageId = channel?.messageId || Number(await env.KV.get(`channel_msg:${rel.tag_name}`)) || 0;
-  const channelFileId = await env.KV.get(`channel_file:${rel.tag_name}`);
+  let channelMessageId = channel?.messageId || Number(await env.KV.get(`channel_msg:${rel.tag_name}`)) || 0;
+  let channelFileId = await env.KV.get(`channel_file:${rel.tag_name}`);
+  if (!channelMessageId) {
+    const pinned = await pinnedChannelPost(env.BOT_TOKEN);
+    channelMessageId = pinned.messageId;
+    if (!channelFileId) channelFileId = pinned.fileId;
+  }
   const news = channelMessageId ? await notifySubsNews(env, channelMessageId, channelFileId, rel) : {ok: 0, fail: 0, skipped: 0, subs: 0};
   if (news.ok > 0 || news.skipped > 0 || channel?.ok || lastChannel === rel.tag_name) await env.KV.put("last_tag", rel.tag_name);
   else console.error(JSON.stringify({ notifyFailed: true, tag: rel.tag_name, subs: news.subs, fail: news.fail }));
