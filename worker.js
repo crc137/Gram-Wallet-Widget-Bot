@@ -623,11 +623,6 @@ async function checkNewRelease(env) {
   if (!rel?.tag_name) return;
   const last = await env.KV.get("last_tag");
   if (last === rel.tag_name) return;
-  if (!last) {
-    await env.KV.put("last_tag", rel.tag_name);
-    await env.KV.put("last_channel_tag", rel.tag_name);
-    return;
-  }
   apkCache = { tag: "", fileId: null };
   const apk = apkFromRelease(rel);
   if (!apk.url) {
@@ -635,9 +630,10 @@ async function checkNewRelease(env) {
     return;
   }
   let fileId = null;
+  let channel = null;
   const lastChannel = await env.KV.get("last_channel_tag");
   if (lastChannel !== rel.tag_name) {
-    const channel = await postReleaseToChannel(env.BOT_TOKEN, rel, apk, null);
+    channel = await postReleaseToChannel(env.BOT_TOKEN, rel, apk, null);
     if (channel.fileId) fileId = channel.fileId;
     if (channel.ok) await env.KV.put("last_channel_tag", rel.tag_name);
     else console.error(JSON.stringify({ channelNotify: channel }));
@@ -666,8 +662,9 @@ async function checkNewRelease(env) {
     }
   }
   if (fileId) rememberApkFileId(rel.tag_name, fileId);
-  await env.KV.put("last_tag", rel.tag_name);
-  console.log(JSON.stringify({ notified: true, tag: rel.tag_name, channel: !!channel.ok, subs: keys.length, ok, fail, skipped }));
+  if (ok > 0 || skipped > 0 || channel?.ok || lastChannel === rel.tag_name) await env.KV.put("last_tag", rel.tag_name);
+  else console.error(JSON.stringify({ notifyFailed: true, tag: rel.tag_name, subs: keys.length, fail }));
+  console.log(JSON.stringify({ notified: true, tag: rel.tag_name, channel: !!channel?.ok, subs: keys.length, ok, fail, skipped }));
 }
 
 async function edit(token, chatId, messageId, text, rows, parseMode) {
