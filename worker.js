@@ -67,7 +67,7 @@ export default {
       const secret = env.WEBHOOK_SECRET || "";
       const origin = String(env.PUBLIC_BASE || "https://gramwalletwidget.coonlink.com").replace(/\/$/, "");
       const hook = `${origin}/webhook${secret ? `?s=${encodeURIComponent(secret)}` : ""}`;
-      const r = await tg(env.BOT_TOKEN, "setWebhook", {url: hook,allowed_updates: ["message", "callback_query", "pre_checkout_query"],drop_pending_updates: true});
+      const r = await tg(env.BOT_TOKEN, "setWebhook", {url: hook,allowed_updates: ["message", "channel_post", "callback_query", "pre_checkout_query"],drop_pending_updates: true});
       return json({ ...r, webhook: hook });
     }
     if (request.method === "POST" && url.pathname === "/push-channel") {
@@ -104,6 +104,10 @@ async function handleUpdate(update, env) {
     }
     if (update.callback_query) {
       await onCallback(update.callback_query, token, env);
+      return;
+    }
+    if (update.channel_post) {
+      await onChannelPost(update.channel_post, token, env);
       return;
     }
     const msg = update.message;
@@ -155,7 +159,7 @@ async function onCallback(cq, token, env) {
 
   if (data === CB.skip) {
     await tg(token, "answerCallbackQuery", { callback_query_id: cq.id });
-    await deliverApk(token, chatId, messageId, t(lang, "skipThanks"), lang, env);
+    await deliverNews(token, chatId, messageId, t(lang, "skipThanks"), lang, env);
     return;
   }
 
@@ -206,7 +210,7 @@ async function onCallback(cq, token, env) {
     await markDonorTg(env, userId);
     await tg(token, "answerCallbackQuery", { callback_query_id: cq.id });
     const code = await issueDonorCode(env, userId);
-    await deliverApk(token, chatId, messageId, notesJoin(t(lang, "cardOk"), t(lang, "donorCode", { code })), lang, env);
+    await deliverNews(token, chatId, messageId, notesJoin(t(lang, "cardOk"), t(lang, "donorCode", { code })), lang, env);
     return;
   }
 
@@ -220,7 +224,7 @@ async function onCallback(cq, token, env) {
     if (found.source) await markDonorAddr(env, found.source);
     await tg(token, "answerCallbackQuery", { callback_query_id: cq.id });
     const code = await issueDonorCode(env, userId);
-    await deliverApk(token, chatId, messageId, notesJoin(t(lang, "tonOk"), t(lang, "donorCode", { code })), lang, env);
+    await deliverNews(token, chatId, messageId, notesJoin(t(lang, "tonOk"), t(lang, "donorCode", { code })), lang, env);
     return;
   }
 
@@ -237,12 +241,12 @@ async function onPaid(msg, token, env) {
   const caption = code ? notesJoin(t(lang, "thanks"), t(lang, "donorCode", { code })) : t(lang, "thanks");
   const parts = String(sp.invoice_payload || "").split(":");
   if (parts[0] !== "gw" || parts.length < 4) {
-    await deliverApk(token, msg.chat.id, null, caption, lang, env);
+    await deliverNews(token, msg.chat.id, null, caption, lang, env);
     return;
   }
   const chatId = Number(parts[1]);
   const messageId = Number(parts[2]);
-  await deliverApk(token, chatId || msg.chat.id, messageId || null, caption, lang, env);
+  await deliverNews(token, chatId || msg.chat.id, messageId || null, caption, lang, env);
 }
 
 async function createStarsLink(token, chatId, messageId, userId, lang) {
@@ -522,30 +526,71 @@ async function sendApkDocument(token, chatId, apk, fileId) {
   return sent;
 }
 
-async function deliverApk(token, chatId, messageId, caption, lang, env) {
+function channelId() {return channelTargets()[0] || "@GramWalletWidget";}
+
+function channelLink(messageId) {
+  const id = String(channelId()).replace(/^@/, "");
+  return messageId ? `https://t.me/${id}/${messageId}` : `https://t.me/${id}`;
+}
+
+async function sendChannelNews(token, chatId, lang, messageId, extra) {
+  if (messageId) {
+    const copied = await tg(token, "copyMessage", {chat_id: chatId, from_chat_id: channelId(), message_id: messageId});
+    if (copied?.ok) return {ok: true, copied: true};
+  }
+  const text = `${extra ? `${extra}\n\n` : ""}${t(lang, "newsLink", {link: channelLink(messageId)})}`;
+  const body = {chat_id: chatId, text};
+  if (extra && /<code>/.test(extra)) body.parse_mode = "HTML";
+  const sent = await tg(token, "sendMessage", body);
+  return {...sent, copied: false};
+}
+
+async function deliverNews(token, chatId, messageId, caption, lang, env) {
   if (env) await rememberSub(env, chatId, lang);
   if (messageId) await edit(token, chatId, messageId, t(lang, "sending"), []);
-  const rel = await getLatestRelease();
-  let apk = apkFromRelease(rel);
-  if (!apk.url && env?.KV) {
-    const tag = await env.KV.get("last_tag");
-    if (tag) apk = {...apkMetaFromTag(tag), body: apk.body || ""};
+  const tag = env?.KV ? await env.KV.get("last_channel_tag") : "";
+  const channelMessageId = tag ? Number(await env.KV.get(`channel_msg:${tag}`)) || 0 : 0;
+  const out = await sendChannelNews(token, chatId, lang, channelMessageId, caption);
+  if (!out?.ok) return;
+  if (out.copied && messageId) {
+    const html = /<code>/.test(caption || "");
+    await edit(token, chatId, messageId, caption, [], html ? "HTML" : undefined);
   }
-  const html = /<code>/.test(caption || "");
-  const notes = formatChangelog(lang, rel);
-  const doneText = notesJoin(caption, html && notes ? htmlEscape(notes) : notes);
-  if (!apk.url) {
-    console.error(JSON.stringify({ noApkUrl: true, tag: apk.tag || null }));
-    await sendDoneText(token, chatId, messageId, t(lang, "apkError"), false);
-    return;
+  if (env) await trackDownload(env, tag || "");
+  if (env && tag) await markGot(env, chatId, tag);
+}
+
+async function notifySubsNews(env, messageId) {
+  const keys = await listSubs(env);
+  let ok = 0;
+  let fail = 0;
+  let skipped = 0;
+  for (const key of keys) {
+    const chatId = key.name.slice(4);
+    try {
+      if (messageId && (await env.KV.get(`news:${chatId}`)) === String(messageId)) {skipped += 1; continue;}
+      const lang = (await env.KV.get(key.name)) || config.defaultLang;
+      const out = await sendChannelNews(env.BOT_TOKEN, chatId, lang, messageId, "");
+      if (out?.ok) {
+        ok += 1;
+        if (messageId) await env.KV.put(`news:${chatId}`, String(messageId));
+      } else {fail += 1;}
+    } catch (err) {
+      fail += 1;
+      console.error(JSON.stringify({ newsFail: String(err), chatId }));
+    }
   }
-  const sent = await sendApkDocument(token, chatId, apk, cachedApkFileId(apk.tag));
-  const fileId = sent?.result?.document?.file_id;
-  if (fileId) rememberApkFileId(apk.tag, fileId);
-  if (!sent?.ok) return;
-  if (env) await trackDownload(env, apk.tag || rel?.tag_name || "");
-  if (env && rel?.tag_name) await markGot(env, chatId, rel.tag_name);
-  await sendDoneText(token, chatId, messageId, doneText, html);
+  return {ok, fail, skipped, subs: keys.length};
+}
+
+async function onChannelPost(post, token, env) {
+  const messageId = post?.message_id;
+  if (!messageId || !env?.KV) return;
+  const key = `channel_seen:${messageId}`;
+  if (await env.KV.get(key)) return;
+  await env.KV.put(key, "1", {expirationTtl: 60 * 60 * 24 * 30});
+  const out = await notifySubsNews(env, messageId);
+  console.log(JSON.stringify({channelPost: messageId, ...out}));
 }
 
 function notesJoin(caption, notes) {return notes ? `${caption}\n\n${notes}` : caption;}
@@ -582,7 +627,7 @@ function channelTargets() {
   return out.length ? out.slice(0, 1) : ["@GramWalletWidget"];
 }
 
-async function postReleaseToChannel(token, rel, apk, fileId) {
+async function postReleaseToChannel(token, rel, apk, fileId, env) {
   const targets = channelTargets();
   if (!targets.length) return { ok: false, error: "no_channel", fileId: fileId || null };
   const lang = config.channelLang || "ru";
@@ -598,6 +643,7 @@ async function postReleaseToChannel(token, rel, apk, fileId) {
       if (sent?.ok) {
         used = chatId;
         if (sent.result?.document?.file_id) nextFileId = sent.result.document.file_id;
+        if (sent.result?.message_id && env?.KV) await env.KV.put(`channel_msg:${apk.tag}`, String(sent.result.message_id));
         break;
       }
       console.error(JSON.stringify({ channelSend: sent, chatId }));
@@ -605,7 +651,7 @@ async function postReleaseToChannel(token, rel, apk, fileId) {
       console.error(JSON.stringify({ channelFail: String(err), chatId }));
     }
   }
-  return { ok: !!last?.ok, chatId: used, fileId: nextFileId, result: last };
+  return { ok: !!last?.ok, chatId: used, fileId: nextFileId, messageId: last?.result?.message_id || 0, result: last };
 }
 
 async function pushReleaseToChannel(env) {
@@ -615,7 +661,7 @@ async function pushReleaseToChannel(env) {
   if (already === rel.tag_name) return { ok: true, tag: rel.tag_name, chatId: null, skipped: true };
   const apk = apkFromRelease(rel);
   if (!apk.url) return { ok: false, error: "no_apk", tag: rel.tag_name };
-  const out = await postReleaseToChannel(env.BOT_TOKEN, rel, apk, cachedApkFileId(apk.tag));
+  const out = await postReleaseToChannel(env.BOT_TOKEN, rel, apk, cachedApkFileId(apk.tag), env);
   if (out.fileId) rememberApkFileId(apk.tag, out.fileId);
   if (out.ok && env?.KV) await env.KV.put("last_channel_tag", rel.tag_name);
   return { ok: !!out.ok, tag: rel.tag_name, chatId: out.chatId || null, error: out.error || null };
@@ -633,42 +679,18 @@ async function checkNewRelease(env) {
     console.error(JSON.stringify({ noApk: rel.tag_name }));
     return;
   }
-  let fileId = null;
   let channel = null;
   const lastChannel = await env.KV.get("last_channel_tag");
   if (lastChannel !== rel.tag_name) {
-    channel = await postReleaseToChannel(env.BOT_TOKEN, rel, apk, null);
-    if (channel.fileId) fileId = channel.fileId;
+    channel = await postReleaseToChannel(env.BOT_TOKEN, rel, apk, null, env);
     if (channel.ok) await env.KV.put("last_channel_tag", rel.tag_name);
     else console.error(JSON.stringify({ channelNotify: channel }));
   }
-  const keys = await listSubs(env);
-  let ok = 0;
-  let fail = 0;
-  let skipped = 0;
-  for (const key of keys) {
-    const chatId = key.name.slice(4);
-    try {
-      if (await alreadyGot(env, chatId, rel.tag_name)) {skipped += 1; continue;}
-      const lang = (await env.KV.get(key.name)) || config.defaultLang;
-      const text = formatChangelog(lang, rel) || t(lang, "updateTitle", { version: rel.tag_name });
-      await tg(env.BOT_TOKEN, "sendMessage", { chat_id: chatId, text });
-      const sent = await sendApkDocument(env.BOT_TOKEN, chatId, apk, fileId);
-      if (sent?.ok) {
-        ok += 1;
-        await trackDownload(env, rel.tag_name);
-        await markGot(env, chatId, rel.tag_name);
-        if (sent.result?.document?.file_id) fileId = sent.result.document.file_id;
-      } else {fail += 1;}
-    } catch (err) {
-      fail += 1;
-      console.error(JSON.stringify({ notifyFail: String(err), chatId }));
-    }
-  }
-  if (fileId) rememberApkFileId(rel.tag_name, fileId);
-  if (ok > 0 || skipped > 0 || channel?.ok || lastChannel === rel.tag_name) await env.KV.put("last_tag", rel.tag_name);
-  else console.error(JSON.stringify({ notifyFailed: true, tag: rel.tag_name, subs: keys.length, fail }));
-  console.log(JSON.stringify({ notified: true, tag: rel.tag_name, channel: !!channel?.ok, subs: keys.length, ok, fail, skipped }));
+  const channelMessageId = channel?.messageId || Number(await env.KV.get(`channel_msg:${rel.tag_name}`)) || 0;
+  const news = channelMessageId ? await notifySubsNews(env, channelMessageId) : {ok: 0, fail: 0, skipped: 0, subs: 0};
+  if (news.ok > 0 || news.skipped > 0 || channel?.ok || lastChannel === rel.tag_name) await env.KV.put("last_tag", rel.tag_name);
+  else console.error(JSON.stringify({ notifyFailed: true, tag: rel.tag_name, subs: news.subs, fail: news.fail }));
+  console.log(JSON.stringify({ notified: true, tag: rel.tag_name, channel: !!channel?.ok, messageId: channelMessageId, subs: news.subs, ok: news.ok, fail: news.fail, skipped: news.skipped }));
 }
 
 async function edit(token, chatId, messageId, text, rows, parseMode) {
