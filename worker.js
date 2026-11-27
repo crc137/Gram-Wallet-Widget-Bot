@@ -526,13 +526,17 @@ async function deliverApk(token, chatId, messageId, caption, lang, env) {
   if (env) await rememberSub(env, chatId, lang);
   if (messageId) await edit(token, chatId, messageId, t(lang, "sending"), []);
   const rel = await getLatestRelease();
-  const apk = apkFromRelease(rel);
+  let apk = apkFromRelease(rel);
+  if (!apk.url && env?.KV) {
+    const tag = await env.KV.get("last_tag");
+    if (tag) apk = {...apkMetaFromTag(tag), body: apk.body || ""};
+  }
   const html = /<code>/.test(caption || "");
   const notes = formatChangelog(lang, rel);
   const doneText = notesJoin(caption, html && notes ? htmlEscape(notes) : notes);
   if (!apk.url) {
     console.error(JSON.stringify({ noApkUrl: true, tag: apk.tag || null }));
-    await sendDoneText(token, chatId, messageId, doneText || caption, html);
+    await sendDoneText(token, chatId, messageId, t(lang, "apkError"), false);
     return;
   }
   const sent = await sendApkDocument(token, chatId, apk, cachedApkFileId(apk.tag));
