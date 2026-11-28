@@ -27,13 +27,13 @@ export default {
     if (request.method === "POST" && url.pathname === "/stats/wallet") {
       let body;
       try { body = await request.json(); } catch { return json({ ok: false, error: "bad json" }, 400); }
-      const out = await trackWalletHash(env, body?.hash, body?.address, body?.gram);
+      const out = await trackWalletHash(env, body?.hash, body?.address, body?.gram, body?.beta);
       return json(out, out.ok ? 200 : 400);
     }
     if (request.method === "POST" && url.pathname === "/stats/open") {
       let body = {};
       try { body = await request.json(); } catch {}
-      const out = await trackOpen(env, body?.device || body?.model || "");
+      const out = await trackOpen(env, body?.device || body?.model || "", body?.beta);
       return json(out);
     }
     if (request.method === "GET" && url.pathname === "/tasks") {
@@ -796,7 +796,7 @@ async function trackDownload(env, tag) {
   await incrStat(env, `stat:dl:v:${clean}`);
 }
 
-async function trackWalletHash(env, hash, address, gram) {
+async function trackWalletHash(env, hash, address, gram, beta) {
   let h = String(hash || "").trim().toLowerCase();
   const addr = String(address || "").trim();
   if (!/^[a-f0-9]{64}$/.test(h) && addr) {
@@ -805,6 +805,7 @@ async function trackWalletHash(env, hash, address, gram) {
   }
   if (!/^[a-f0-9]{64}$/.test(h)) return { ok: false, error: "hash required", added: false };
   if (!env?.KV) return { ok: false, error: "kv missing", added: false };
+  if (beta === true || beta === "true") await incrStat(env, "stat:beta:wallets");
   const key = `stat:w:${h}`;
   const prev = await env.KV.get(key);
   const now = Date.now();
@@ -826,9 +827,10 @@ async function trackWalletHash(env, hash, address, gram) {
   return { ok: true, added: true, wallets: total };
 }
 
-async function trackOpen(env, device) {
+async function trackOpen(env, device, beta) {
   if (!env?.KV) return { ok: false };
   await incrStat(env, "stat:opens");
+  if (beta === true || beta === "true") await incrStat(env, "stat:beta:opens");
   const model = sanitizeDevice(device);
   if (model) await incrStat(env, `stat:dev:${model}`);
   return { ok: true, device: model || null };
@@ -911,6 +913,8 @@ async function loadStats(env) {
   const downloadsTotal = Number((env?.KV && await env.KV.get("stat:dl:total")) || 0) || 0;
   const wallets = Number((env?.KV && await env.KV.get("stat:wallets")) || 0) || 0;
   const opens = Number((env?.KV && await env.KV.get("stat:opens")) || 0) || 0;
+  const betaWallets = Number((env?.KV && await env.KV.get("stat:beta:wallets")) || 0) || 0;
+  const betaOpens = Number((env?.KV && await env.KV.get("stat:beta:opens")) || 0) || 0;
   const versions = [];
   const devices = [];
   if (env?.KV) {
@@ -963,7 +967,7 @@ async function loadStats(env) {
     });
   }
   const usdRate = await fetchGramUsd(env);
-  return {downloadsTotal, wallets, opens, versions, devices,deviceModels: devices.length,recentApp: recentApp.slice(0, 20),hotApp,usdRate,updatedAt: new Date().toISOString()};
+  return {downloadsTotal, wallets, opens, betaWallets, betaOpens, betaReports: betaWallets + betaOpens, versions, devices,deviceModels: devices.length,recentApp: recentApp.slice(0, 20),hotApp,usdRate,updatedAt: new Date().toISOString()};
 }
 
 async function fetchGramUsd(env) {
@@ -1083,6 +1087,7 @@ function statsHtml(data, lang = "en") {
     heroHint: "Скачивания, открытия и кошельки внутри приложения",
     live: "live",
     dl: "Скачивания", wallets: "Кошельки", opens: "Открытия", models: "Модели",
+    beta: "Beta-отчёты",
     doneOf: "скачиваний релизов",
     releases: "Релизы", phones: "Телефоны", devices: "устройств",
     hot: "Крупнейшие балансы", neu: "Новые кошельки",
@@ -1095,6 +1100,7 @@ function statsHtml(data, lang = "en") {
     heroHint: "Downloads, opens and wallets inside the app",
     live: "live",
     dl: "Downloads", wallets: "Wallets", opens: "Opens", models: "Models",
+    beta: "Beta reports",
     doneOf: "release downloads",
     releases: "Releases", phones: "Phones", devices: "devices",
     hot: "Largest balances", neu: "New wallets",
@@ -1105,6 +1111,7 @@ function statsHtml(data, lang = "en") {
   const downloads = Number(data.downloadsTotal) || 0;
   const wallets = Number(data.wallets) || 0;
   const opens = Number(data.opens) || 0;
+  const betaReports = Number(data.betaReports) || 0;
   const models = Number(data.deviceModels) || 0;
   const versions = data.versions || [];
   const verTotal = versions.reduce((s, v) => s + (Number(v.count) || 0), 0) || 1;
@@ -1297,7 +1304,7 @@ ul li.empty{padding:14px 16px;color:var(--mute2);font-size:13px}
     <div class="panel">
       <div class="hero-grid">
         <div>
-          <p class="hero-copy">${esc(t.heroHint)}</p>
+          <p class="hero-copy">${esc(t.heroHint)}${betaReports ? ` · ${betaReports} ${esc(t.beta)}` : ""}</p>
           <div class="hero-metrics"><b>${downloads}</b><span>${esc(t.doneOf)}</span></div>
         </div>
         <dl class="tiles">
