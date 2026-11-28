@@ -68,6 +68,8 @@ export default {
       const origin = String(env.PUBLIC_BASE || "https://gramwalletwidget.coonlink.com").replace(/\/$/, "");
       const hook = `${origin}/webhook${secret ? `?s=${encodeURIComponent(secret)}` : ""}`;
       const r = await tg(env.BOT_TOKEN, "setWebhook", {url: hook,allowed_updates: ["message", "channel_post", "callback_query", "pre_checkout_query"],drop_pending_updates: true});
+      await tg(env.BOT_TOKEN, "setMyCommands", {language_code: "en", commands: [{command: "start", description: "Start"},{command: "profile", description: "My profile"}]});
+      await tg(env.BOT_TOKEN, "setMyCommands", {language_code: "ru", commands: [{command: "start", description: "Начать"},{command: "profile", description: "Мой профиль"}]});
       return json({ ...r, webhook: hook });
     }
     if (request.method === "POST" && url.pathname === "/push-channel") {
@@ -116,6 +118,11 @@ async function handleUpdate(update, env) {
       await onPaid(msg, token, env);
       return;
     }
+    const cmd = String(msg.text || "").trim().split(/\s/)[0].split("@")[0];
+    if (cmd === "/profile") {
+      await showProfile(msg.chat.id, token, msg.from, env);
+      return;
+    }
     if (msg.text && msg.text.startsWith("/start")) {
       const lang = langOf(msg.from);
       await rememberSub(env, msg.chat.id, lang);
@@ -131,6 +138,26 @@ async function showWelcome(chatId, token, lang) {
   const r = await tg(token, "sendMessage", {chat_id: chatId,text,reply_markup: { inline_keyboard: mainKb(lang) }});
   console.log(JSON.stringify({ start: true, lang, text, tg: r }));
   if (!r?.ok) console.error(JSON.stringify({ startFail: r }));
+}
+
+async function showProfile(chatId, token, from, env) {
+  const lang = langOf(from);
+  const userId = from?.id;
+  const kv = env?.KV;
+  const donor = userId != null && kv ? !!(await kv.get(`donor:tg:${userId}`)) : false;
+  const code = userId != null && kv ? (await kv.get(`donor:tgcode:${userId}`) || "") : "";
+  const address = userId != null && kv ? (await kv.get(`profile:tg:${userId}`) || "") : "";
+  const name = [from?.first_name, from?.last_name].filter(Boolean).join(" ") || (from?.username ? "@" + from.username : "");
+  const text = t(lang, "profile", {
+    name: htmlEscape(name),
+    id: String(userId ?? "—"),
+    username: from?.username ? "@" + htmlEscape(from.username) : "—",
+    wallet: address ? `<code>${htmlEscape(shortAddr(address))}</code>` : t(lang, "profileNone"),
+    donor: donor ? t(lang, "profileYes") : t(lang, "profileNo"),
+    code: code ? `<code>${htmlEscape(code)}</code>` : t(lang, "profileNone"),
+    activation: t(lang, "profileActivationSoon"),
+  });
+  await tg(token, "sendMessage", { chat_id: chatId, text, parse_mode: "HTML" });
 }
 
 async function onCallback(cq, token, env) {
@@ -383,6 +410,7 @@ async function claimDonorCode(env, address, code) {
   if (!userId) return false;
   await markDonorTg(env, userId);
   await markDonorAddr(env, address);
+  await env.KV.put(`profile:tg:${userId}`, address);
   return true;
 }
 
