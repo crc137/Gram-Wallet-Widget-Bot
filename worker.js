@@ -66,6 +66,7 @@ export default {
       if (!address) return json({ ok: false, scam: false, error: "address required" }, 400);
       let scam = false;
       if (env?.KV) {for (const key of addrKeys(address)) {if (await env.KV.get(`scam:addr:${key}`)) {scam = true; break;}}}
+      if (!scam) scam = await isSpamSender(env, address);
       return json({ ok: true, scam });
     }
     if (request.method === "POST" && url.pathname === "/webhook") {
@@ -377,6 +378,38 @@ async function findTonPayment(userId) {
 }
 
 const SCAM_VOTES_NEEDED = 3;
+const SCAM_DUST_NANO = 1e6;
+const SCAM_RECIPIENTS_NEEDED = 10;
+const SCAM_PAGES = 3;
+
+async function isSpamSender(env, address) {
+  const canon = addrKeys(address).sort()[0];
+  const cacheKey = `scam:beh:${canon}`;
+  if (env?.KV) {const cached = await env.KV.get(cacheKey); if (cached) return cached === "1";}
+  const recipients = new Set();
+  let cursor = "";
+  for (let page = 0; page < SCAM_PAGES; page++) {
+    const url = `https://gram.org/api/accounts/${encodeURIComponent(address)}/actions` + (cursor ? `?cursor=${encodeURIComponent(cursor)}` : "");
+    const res = await fetch(url, { headers: { accept: "application/json" } }).catch(() => null);
+    if (!res || !res.ok) return false;
+    const data = await res.json().catch(() => null);
+    for (const item of data?.actions || []) {
+      const presentation = item?.presentation;
+      if (!presentation || presentation.type !== "ton_transfer") continue;
+      const details = presentation.details || item?.details || {};
+      if (!addrKeys(String(details.source || "")).some((key) => addrKeys(address).includes(key))) continue;
+      const value = Number(details.value || 0);
+      if (!(value > 0 && value <= SCAM_DUST_NANO)) continue;
+      const to = String(details.destination || "");
+      if (to) recipients.add(addrKeys(to).sort()[0]);
+    }
+    cursor = String(data?.next || "");
+    if (!cursor) break;
+  }
+  const spam = recipients.size >= SCAM_RECIPIENTS_NEEDED;
+  if (env?.KV) await env.KV.put(cacheKey, spam ? "1" : "0", { expirationTtl: 3600 });
+  return spam;
+}
 
 async function reportScam(env, body) {
   if (!env?.KV) return { ok: false, error: "storage unavailable" };
