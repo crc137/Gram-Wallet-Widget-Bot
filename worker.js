@@ -55,6 +55,21 @@ export default {
       const donor = await claimDonorCode(env, address, code);
       return json({ ok: true, donor });
     }
+    if (request.method === "POST" && url.pathname === "/scam/report") {
+      let body;
+      try { body = await request.json(); } catch { return json({ ok: false, error: "bad json" }, 400); }
+      const address = String(body?.address || "").trim();
+      if (!address || !env?.KV) return json({ ok: false, error: "address required" }, 400);
+      for (const key of addrKeys(address)) await env.KV.put(`scam:addr:${key}`, "1");
+      return json({ ok: true });
+    }
+    if (request.method === "GET" && url.pathname === "/scam/check") {
+      const address = String(url.searchParams.get("address") || "").trim();
+      if (!address) return json({ ok: false, scam: false, error: "address required" }, 400);
+      let scam = false;
+      if (env?.KV) {for (const key of addrKeys(address)) {if (await env.KV.get(`scam:addr:${key}`)) {scam = true; break;}}}
+      return json({ ok: true, scam });
+    }
     if (request.method === "POST" && url.pathname === "/webhook") {
       if (env.WEBHOOK_SECRET && url.searchParams.get("s") !== env.WEBHOOK_SECRET) {return new Response("forbidden", { status: 403 })}
       let update;
