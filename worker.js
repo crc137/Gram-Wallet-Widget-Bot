@@ -58,10 +58,8 @@ export default {
     if (request.method === "POST" && url.pathname === "/scam/report") {
       let body;
       try { body = await request.json(); } catch { return json({ ok: false, error: "bad json" }, 400); }
-      const address = String(body?.address || "").trim();
-      if (!address || !env?.KV) return json({ ok: false, error: "address required" }, 400);
-      for (const key of addrKeys(address)) await env.KV.put(`scam:addr:${key}`, "1");
-      return json({ ok: true });
+      const out = await reportScam(env, body);
+      return json(out, out.ok ? 200 : 400);
     }
     if (request.method === "GET" && url.pathname === "/scam/check") {
       const address = String(url.searchParams.get("address") || "").trim();
@@ -376,6 +374,43 @@ async function findTonPayment(userId) {
     if (String(inMsg.message || "").trim() === memo) return { source: String(inMsg.source || "").trim() || null };
   }
   return null;
+}
+
+const SCAM_VOTES_NEEDED = 3;
+
+async function reportScam(env, body) {
+  if (!env?.KV) return { ok: false, error: "storage unavailable" };
+  const target = String(body?.address || "").trim();
+  const reporter = String(body?.reporter || "").trim();
+  const txId = String(body?.txId || "").trim();
+  if (!target || !reporter || !txId) return { ok: false, error: "address, reporter and txId required" };
+  if (addrKeys(target).some((key) => addrKeys(reporter).includes(key))) return { ok: false, error: "self report" };
+  if (await env.KV.get(`scam:tx:${txId}`)) return { ok: false, error: "transaction already counted" };
+  if (await isDonorAddress(env, target)) return { ok: false, error: "address is trusted" };
+  const res = await fetch(`https://gram.org/api/accounts/${encodeURIComponent(reporter)}/actions`, { headers: { accept: "application/json" } });
+  if (!res.ok) return { ok: false, error: "chain check failed" };
+  const data = await res.json().catch(() => null);
+  const action = (data?.actions || []).find((item) => String(item?.id || "") === txId);
+  const presentation = action?.presentation;
+  const details = presentation?.details || action?.details || {};
+  if (!presentation || presentation.type !== "ton_transfer") return { ok: false, error: "transaction not found" };
+  const from = String(details.source || "");
+  const to = String(details.destination || "");
+  if (!addrKeys(to).some((key) => addrKeys(reporter).includes(key))) return { ok: false, error: "not an incoming transfer" };
+  if (!addrKeys(from).some((key) => addrKeys(target).includes(key))) return { ok: false, error: "sender mismatch" };
+  const gram = Number(details.value || 0) / 1e9;
+  const success = presentation.success !== false;
+  const spam = gram <= 0.001 || (!success && gram <= 1);
+  if (!spam) return { ok: false, error: "transaction is not spam" };
+  const canon = addrKeys(target).sort()[0];
+  const voter = addrKeys(reporter).sort()[0];
+  const votes = JSON.parse((await env.KV.get(`scam:votes:${canon}`)) || "[]");
+  if (!votes.includes(voter)) votes.push(voter);
+  await env.KV.put(`scam:votes:${canon}`, JSON.stringify(votes));
+  await env.KV.put(`scam:tx:${txId}`, "1");
+  const blocked = votes.length >= SCAM_VOTES_NEEDED;
+  if (blocked) {for (const key of addrKeys(target)) await env.KV.put(`scam:addr:${key}`, "1");}
+  return { ok: true, votes: votes.length, blocked };
 }
 
 function addrKeys(address) {
