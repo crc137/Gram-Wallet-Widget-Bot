@@ -26,8 +26,8 @@ export function pgKV(db) {
 
 export function withPgKV(app) {
   const open = env => {
-    const db = new pg.Pool({connectionString: env.HYPERDRIVE.connectionString, max: 5});
-    return {db, env: {...env, KV: pgKV(db)}};
+   const db = new pg.Pool({connectionString: env.DATABASE_URL,max: 5});
+    return { db, env: {...env, KV: pgKV(db)}};
   };
   return {
     fetch(request, env, ctx) {return app.fetch(request, open(env).env, ctx)},
