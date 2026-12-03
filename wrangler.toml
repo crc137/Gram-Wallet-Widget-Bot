@@ -9,6 +9,10 @@ enabled = true
 [observability.traces]
 enabled = true
 
+[[hyperdrive]]
+binding = "HYPERDRIVE"
+id = "<HYPERDRIVE_ID>"
+
 [previews.observability.logs]
 enabled = true
 head_sampling_rate = 1
@@ -22,6 +26,13 @@ persist = true
 
 [previews.observability.issue_detection]
 enabled = false
+
+[[d1_databases]]
+binding = "DB"
+database_id = "local"
+
+[vars]
+# ADMIN_TOKEN = "admin-secret-for-scam-add"
 
 [triggers]
 crons = ["*/10 * * * *"]
