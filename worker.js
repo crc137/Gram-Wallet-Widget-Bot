@@ -70,6 +70,28 @@ const app = {
       if (!scam) scam = await isSpamSender(env, address);
       return json({ ok: true, scam });
     }
+    if (request.method === "POST" && url.pathname === "/scam/add") {
+      let body;
+      try { body = await request.json(); } catch { return json({ ok: false, scam: false, error: "bad json" }, 400); }
+      const out = await addScamAddress(env, body);
+      return json(out, out.ok ? 200 : 400);
+    }
+    if (request.method === "POST" && url.pathname === "/scam/remove") {
+      let body;
+      try { body = await request.json(); } catch { return json({ ok: false, scam: false, error: "bad json" }, 400); }
+      const out = await removeScamAddress(env, body);
+      return json(out, out.ok ? 200 : 400);
+    }
+    if (request.method === "GET" && url.pathname === "/scam/blocked") {
+      const out = await listScamBlocked(env);
+      return json(out, 200);
+    }
+    if (request.method === "GET" && url.pathname === "/admin") {
+      const key = String(url.searchParams.get("key") || request.headers.get("x-admin-key") || "").trim();
+      const secret = String(env?.ADMIN_TOKEN || "").trim();
+      if (secret && key !== secret) return new Response("forbidden", { status: 403 });
+      return new Response(adminHtml(env), { status: 200, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
+    }
     if (request.method === "POST" && url.pathname === "/webhook") {
       if (env.WEBHOOK_SECRET && url.searchParams.get("s") !== env.WEBHOOK_SECRET) {return new Response("forbidden", { status: 403 })}
       let update;
@@ -389,27 +411,31 @@ async function isSpamSender(env, address) {
   const canon = addrKeys(address).sort()[0];
   const cacheKey = `scam:beh:${canon}`;
   if (env?.KV) {const cached = await env.KV.get(cacheKey); if (cached) return cached === "1";}
-  const recipients = new Set();
-  let cursor = "";
-  for (let page = 0; page < SCAM_PAGES; page++) {
-    const url = `https://gram.org/api/accounts/${encodeURIComponent(address)}/actions` + (cursor ? `?cursor=${encodeURIComponent(cursor)}` : "");
-    const res = await fetch(url, { headers: { accept: "application/json" } }).catch(() => null);
-    if (!res || !res.ok) return false;
-    const data = await res.json().catch(() => null);
-    for (const item of data?.actions || []) {
-      const presentation = item?.presentation;
-      if (!presentation || presentation.type !== "ton_transfer") continue;
-      const details = presentation.details || item?.details || {};
-      if (!addrKeys(String(details.source || "")).some((key) => addrKeys(address).includes(key))) continue;
-      const value = Number(details.value || 0);
-      if (!(value > 0 && value <= SCAM_DUST_NANO)) continue;
-      const to = String(details.destination || "");
-      if (to) recipients.add(addrKeys(to).sort()[0]);
+  let spam = false;
+  if (await scamBlockedInDb(env, canon)) spam = true;
+  if (!spam) {
+    const recipients = new Set();
+    let cursor = "";
+    for (let page = 0; page < SCAM_PAGES; page++) {
+      const url = `https://gram.org/api/accounts/${encodeURIComponent(address)}/actions` + (cursor ? `?cursor=${encodeURIComponent(cursor)}` : "");
+      const res = await fetch(url, { headers: { accept: "application/json" } }).catch(() => null);
+      if (!res || !res.ok) return false;
+      const data = await res.json().catch(() => null);
+      for (const item of data?.actions || []) {
+        const presentation = item?.presentation;
+        if (!presentation || presentation.type !== "ton_transfer") continue;
+        const details = presentation.details || item?.details || {};
+        if (!addrKeys(String(details.source || "")).some((key) => addrKeys(address).includes(key))) continue;
+        const value = Number(details.value || 0);
+        if (!(value > 0 && value <= SCAM_DUST_NANO)) continue;
+        const to = String(details.destination || "");
+        if (to) recipients.add(addrKeys(to).sort()[0]);
+      }
+      cursor = String(data?.next || "");
+      if (!cursor) break;
     }
-    cursor = String(data?.next || "");
-    if (!cursor) break;
+    spam = recipients.size >= SCAM_RECIPIENTS_NEEDED;
   }
-  const spam = recipients.size >= SCAM_RECIPIENTS_NEEDED;
   if (env?.KV) await env.KV.put(cacheKey, spam ? "1" : "0", { expirationTtl: 3600 });
   return spam;
 }
@@ -440,13 +466,136 @@ async function reportScam(env, body) {
   if (!spam) return { ok: false, error: "transaction is not spam" };
   const canon = addrKeys(target).sort()[0];
   const voter = addrKeys(reporter).sort()[0];
-  const votes = JSON.parse((await env.KV.get(`scam:votes:${canon}`)) || "[]");
+  const db = env?.DB;
+  let votes = [];
+  if (db) {
+    try { const row = await db.prepare("SELECT votes FROM scam_wallets WHERE addr = ?").bind([canon]).first(); if (row) votes = safeScamVotes(row.votes); } catch (err) { console.error(JSON.stringify({ scamDbVotes: String(err) })); }
+  }
+  if (!votes.length) { const kvVotes = safeScamVotes(await env.KV.get(`scam:votes:${canon}`)); if (kvVotes.length) votes = kvVotes; }
   if (!votes.includes(voter)) votes.push(voter);
-  await env.KV.put(`scam:votes:${canon}`, JSON.stringify(votes));
-  await env.KV.put(`scam:tx:${txId}`, "1");
   const blocked = votes.length >= SCAM_VOTES_NEEDED;
-  if (blocked) {for (const key of addrKeys(target)) await env.KV.put(`scam:addr:${key}`, "1");}
+  const ts = Date.now();
+  if (db) {
+    try {
+      const existing = await db.prepare("SELECT addr FROM scam_wallets WHERE addr = ?").bind([canon]).first();
+      if (existing) await db.prepare("UPDATE scam_wallets SET votes = ?, blocked_at = ?, reason = ?, updated_at = ? WHERE addr = ?").bind([JSON.stringify(votes), blocked ? ts : 0, "", ts, canon]).run();
+      else await db.prepare("INSERT INTO scam_wallets (addr, votes, blocked_at, reason, updated_at) VALUES (?, ?, ?, ?, ?)").bind([canon, JSON.stringify(votes), blocked ? ts : 0, "", ts]).run();
+    } catch (err) { console.error(JSON.stringify({ scamDbSave: String(err) })); }
+  }
+  if (env?.KV) {
+    await env.KV.put(`scam:votes:${canon}`, JSON.stringify(votes));
+    await env.KV.put(`scam:tx:${txId}`, "1");
+    if (blocked) {for (const key of addrKeys(target)) await env.KV.put(`scam:addr:${key}`, "1");}
+  }
   return { ok: true, votes: votes.length, blocked };
+}
+
+async function ensureScamTables(env) {
+  const db = env?.DB;
+  if (!db) return false;
+  try {
+    await db.batch([
+      { sql: "CREATE TABLE IF NOT EXISTS scam_wallets (addr TEXT PRIMARY KEY, votes TEXT NOT NULL DEFAULT '[]', blocked_at INTEGER NOT NULL DEFAULT 0, reason TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0)" },
+      { sql: "CREATE TABLE IF NOT EXISTS scam_txs (tx_id TEXT PRIMARY KEY, addr TEXT NOT NULL, reporter TEXT NOT NULL, value INTEGER NOT NULL DEFAULT 0, ts INTEGER NOT NULL DEFAULT 0)" },
+    ]);
+  } catch (err) { console.error(JSON.stringify({ scamDbInit: String(err) })); return false; }
+  return true;
+}
+
+function safeScamVotes(raw) {
+  try { const v = JSON.parse(String(raw || "[]")); return Array.isArray(v) ? v.map(String) : []; } catch { return []; }
+}
+
+async function scamBlockedInDb(env, canon) {
+  const db = env?.DB;
+  if (!db) return false;
+  try {
+    const row = await db.prepare("SELECT addr, votes, blocked_at FROM scam_wallets WHERE addr = ?").bind([canon]).first();
+    if (!row) return false;
+    if (Number(row.blocked_at) > 0) return true;
+    return safeScamVotes(row.votes).length >= SCAM_VOTES_NEEDED;
+  } catch (err) { console.error(JSON.stringify({ scamDbCheck: String(err) })); return false; }
+}
+
+function adminKeyOk(env, body) {
+  const secret = String(env?.ADMIN_TOKEN || "").trim();
+  if (!secret) return true;
+  const key = String(body?.adminKey || body?.key || body?.token || "").trim();
+  return key === secret;
+}
+
+async function addScamAddress(env, body) {
+  const address = String(body?.address || "").trim();
+  const okAdmin = adminKeyOk(env, body);
+  const db = env?.DB;
+  if (!okAdmin) return { ok: false, scam: false, error: "forbidden" };
+  if (!db) return { ok: false, scam: false, error: "db missing" };
+  if (!await ensureScamTables(env)) return { ok: false, scam: false, error: "db init failed" };
+  if (!address || !addrKeys(address).length) return { ok: false, scam: false, error: "address required" };
+  const canon = addrKeys(address).sort()[0];
+  const reason = String(body?.reason || body?.comment || "").trim().slice(0, 200);
+  const ts = Date.now();
+  try {
+    const existing = await db.prepare("SELECT addr FROM scam_wallets WHERE addr = ?").bind([canon]).first();
+    if (existing) await db.prepare("UPDATE scam_wallets SET blocked_at = ?, reason = ?, updated_at = ? WHERE addr = ?").bind([ts, reason, ts, canon]).run();
+    else await db.prepare("INSERT INTO scam_wallets (addr, votes, blocked_at, reason, updated_at) VALUES (?, ?, ?, ?, ?)").bind([canon, "[]", ts, reason, ts]).run();
+    if (env?.KV) {
+      for (const key of addrKeys(address)) await env.KV.put(`scam:addr:${key}`, "1");
+      await env.KV.put(`scam:beh:${canon}`, "1", { expirationTtl: 3600 });
+    }
+  } catch (err) { console.error(JSON.stringify({ scamDbAdd: String(err) })); return { ok: false, scam: false, error: "db write failed" }; }
+  return { ok: true, scam: true, added: true, blocked: true, address: canon, reason };
+}
+
+async function removeScamAddress(env, body) {
+  const address = String(body?.address || "").trim();
+  const okAdmin = adminKeyOk(env, body);
+  const db = env?.DB;
+  if (!okAdmin) return { ok: false, scam: false, error: "forbidden" };
+  if (!db) return { ok: false, scam: false, error: "db missing" };
+  if (!address) return { ok: false, scam: false, error: "address required" };
+  const canon = addrKeys(address).sort()[0];
+  try {
+    await db.prepare("DELETE FROM scam_wallets WHERE addr = ?").bind([canon]).run();
+    if (env?.KV) {
+      for (const key of addrKeys(address)) await env.KV.delete(`scam:addr:${key}`);
+      await env.KV.delete(`scam:beh:${canon}`);
+    }
+  } catch (err) { console.error(JSON.stringify({ scamDbRemove: String(err) })); return { ok: false, scam: false, error: "db delete failed" }; }
+  return { ok: true, scam: false, removed: true, address: canon };
+}
+
+async function listScamBlocked(env) {
+  const db = env?.DB;
+  if (db) {
+    try {
+      if (await ensureScamTables(env)) {
+        const res = await db.prepare("SELECT addr, votes, blocked_at, reason, updated_at FROM scam_wallets ORDER BY updated_at DESC LIMIT 200").all();
+        const rows = (res?.results || []).filter((r) => Number(r.blocked_at) > 0 || safeScamVotes(r.votes).length >= SCAM_VOTES_NEEDED);
+        if (rows.length) {
+          return {
+            ok: true,
+            count: rows.length,
+            blocked: rows.map((r) => ({ address: String(r.addr || ""), reason: String(r.reason || ""), votes: safeScamVotes(r.votes).length, blockedAt: Number(r.blocked_at) || 0, updatedAt: Number(r.updated_at) || 0 })),
+          };
+        }
+      }
+    } catch (err) { console.error(JSON.stringify({ scamDbList: String(err) })); }
+  }
+  const out = [];
+  if (env?.KV) {
+    let cursor;
+    do {
+      const page = await env.KV.list({ prefix: "scam:addr:", cursor });
+      for (const key of page.keys || []) {
+        const addr = key.name.slice("scam:addr:".length);
+        if (out.some((x) => x.address === addr)) continue;
+        out.push({ address: addr, reason: "manual", votes: SCAM_VOTES_NEEDED, blockedAt: Date.now(), updatedAt: Date.now() });
+      }
+      cursor = page.list_complete ? null : page.cursor;
+    } while (cursor);
+  }
+  return { ok: true, count: out.length, blocked: out.slice(0, 50) };
 }
 
 function addrKeys(address) {
@@ -1163,6 +1312,120 @@ function brandLogo(brand) {
 function gramMark() {return `<svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true"><path fill="#0098EA" d="M12 2.2 20.2 7v10L12 21.8 3.8 17V7L12 2.2Zm0 2.9L6.6 8.2v7.6L12 19l5.4-3.2V8.2L12 5.1Z"/></svg>`;}
 function rankTone(i) { return i === 0 ? "r1" : i === 1 ? "r2" : i === 2 ? "r3" : "rn"; }
 function prettyDevice(model) {return String(model || "").trim().replace(/^xiaomi\s+/i, "Xiaomi ").replace(/^samsung\s+/i, "Samsung ").replace(/^google\s+/i, "Google ");}
+
+function adminHtml(env) {
+  const defaultAdmin = String(env?.ADMIN_TOKEN || "");
+  return `<!doctype html>
+<html lang="en" class="dark">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="description" content="Gram Wallet scam admin: manual blocking of scammer wallets." />
+<title>Scam Admin · Gram Wallet</title>
+<style>
+:root{--page:#0a0a0a;--bg:#0a0a0a;--muted:#171717;--shell:rgba(23,23,23,.6);--fg:#ededed;--fg-15:rgba(237,237,237,.15);--fg-35:rgba(237,237,237,.35);--fg-07:rgba(237,237,237,.07);--mute:#a3a3a3;--border:#262626}
+*{box-sizing:border-box}
+body{margin:0;background:var(--page);color:var(--fg);font:14px/1.45 Geist,ui-sans-serif,system-ui,-apple-system,sans-serif}
+main{max-width:720px;margin:0 auto;padding:24px 16px 64px;display:flex;flex-direction:column;gap:16px}
+h1{margin:0;font-size:22px;font-weight:600}
+.sub{margin:4px 0 0;color:var(--mute);font-size:13px}
+.panel{background:var(--bg);border:1px solid var(--shell);border-radius:18px;padding:16px;display:flex;flex-direction:column;gap:10px}
+label{font-size:12px;color:var(--mute);font-weight:500}
+input,textarea{background:var(--muted);border:1px solid var(--border);border-radius:10px;color:var(--fg);padding:10px 12px;font:14px;font-family:inherit;outline:none}
+input:focus{border-color:#08f}
+button{height:40px;padding:0 14px;border-radius:10px;border:0;background:var(--fg);color:var(--bg);font-weight:600;cursor:pointer}
+button.ghost{background:transparent;border:1px solid var(--border);color:var(--fg)}
+ul{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
+li{display:flex;align-items:center;gap:10px;background:var(--shell);border-radius:12px;padding:10px 12px}
+li .who{flex:1;min-width:0}
+li .who .mono{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px}
+li .who .why{font-size:12px;color:var(--mute);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+li .who .why:empty{display:none}
+.empty{padding:14px 16px;color:var(--mute2,#737373);font-size:13px}
+.row{display:flex;gap:8px}
+</style>
+</head>
+<body>
+<main>
+  <div>
+    <h1>Scam Admin</h1>
+    <p class="sub">Gram Wallet · manual scam wallet blocking.</p>
+  </div>
+  <section class="panel">
+    <h2 style="margin:0;font-size:14px;font-weight:500">Add scammer wallet</h2>
+    <label for="addr">Wallet address</label>
+    <input id="addr" placeholder="EQ..." autocomplete="off" />
+    <label for="reason">Reason (optional)</label>
+    <input id="reason" placeholder="e.g. rug pull" />
+    <div class="row">
+      <button id="addBtn">Add to scam</button>
+      <button id="reloadBtn" class="ghost">Reload</button>
+    </div>
+  </section>
+  <section class="panel">
+    <h2 style="margin:0;font-size:14px;font-weight:500">Blocked wallets</h2>
+    <ul id="list"></ul>
+  </section>
+</main>
+<script>
+(function () {
+  var addrEl = document.getElementById('addr');
+  var reasonEl = document.getElementById('reason');
+  var listEl = document.getElementById('list');
+  var addBtn = document.getElementById('addBtn');
+  var reloadBtn = document.getElementById('reloadBtn');
+  var admin = ${JSON.stringify(defaultAdmin)};
+
+  function esc(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+
+  async function api(path, body) {
+    var r = await fetch(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(Object.assign({ adminKey: admin }, body || {})) });
+    return r.json();
+  }
+
+  async function load() {
+    var r = await fetch('/scam/blocked');
+    var data = await r.json();
+    var rows = (data && data.blocked) ? data.blocked : [];
+    listEl.innerHTML = '';
+    if (!rows.length) { listEl.innerHTML = '<li class="empty">No blocked wallets.</li>'; return; }
+    for (var i = 0; i < rows.length; i++) {
+      var row = rows[i];
+      var li = document.createElement('li');
+      var who = document.createElement('div');
+      who.className = 'who';
+      var mono = document.createElement('span');
+      mono.className = 'mono';
+      mono.textContent = row.address;
+      var why = document.createElement('div');
+      why.className = 'why';
+      why.textContent = 'votes: ' + row.votes + (row.reason ? ' · ' + row.reason : '');
+      who.appendChild(mono);
+      who.appendChild(why);
+      var btn = document.createElement('button');
+      btn.textContent = 'Remove';
+      btn.addEventListener('click', async function () { await api('/scam/remove', { address: row.address }); await load(); });
+      li.appendChild(who);
+      li.appendChild(btn);
+      listEl.appendChild(li);
+    }
+  }
+
+  addBtn.addEventListener('click', async function () {
+    var address = addrEl.value.trim();
+    if (!address) { return; }
+    var out = await api('/scam/add', { address: address, reason: reasonEl.value.trim() });
+    alert(JSON.stringify(out));
+    await load();
+  });
+
+  reloadBtn.addEventListener('click', function () { load(); });
+  load();
+})();
+</script>
+</body>
+</html>`;
+}
 
 function statsHtml(data, lang = "en") {
   const ru = lang === "ru";
