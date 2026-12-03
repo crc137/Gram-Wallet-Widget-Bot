@@ -1,3 +1,15 @@
+/*
+✨ CoonDev • https://dev.coonlink.com/
+
+ ▄█▄    ████▄ ████▄    ▄   ██▄   ▄███▄      ▄
+ █▀ ▀▄  █   █ █   █     █  █  █  █▀   ▀      █
+ █   ▀  █   █ █   █ ██   █ █   █ ██▄▄   █     █
+ █▄  ▄▀ ▀████ ▀████ █ █  █ █  █  █▄   ▄▀ █    █
+ ▀███▀              █  █ █ ███▀  ▀███▀    █  █
+                    █   ██                 █▐
+                                           ▐
+*/
+
 import pg from "pg"
 
 const {CF_ACCOUNT_ID, CF_API_TOKEN, DATABASE_URL, KV_ID = "dd570280157c4036a9c4d3df807f4025"} = process.env;
