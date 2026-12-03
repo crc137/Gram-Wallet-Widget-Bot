@@ -573,14 +573,17 @@ async function listScamBlocked(env) {
     } catch (err) { console.error(JSON.stringify({ scamDbList: String(err) })); }
   }
   const out = [];
+  const seenCanon = new Set();
   if (env?.KV) {
     let cursor;
     do {
       const page = await env.KV.list({ prefix: "scam:addr:", cursor });
       for (const key of page.keys || []) {
         const addr = key.name.slice("scam:addr:".length);
-        if (out.some((x) => x.address === addr)) continue;
-        out.push({ address: addr, reason: "manual", votes: SCAM_VOTES_NEEDED, blockedAt: Date.now(), updatedAt: Date.now() });
+        const canon = addrKeys(addr).sort()[0];
+        if (seenCanon.has(canon)) continue;
+        seenCanon.add(canon);
+        out.push({ address: canon, reason: "manual", votes: SCAM_VOTES_NEEDED, blockedAt: Date.now(), updatedAt: Date.now() });
       }
       cursor = page.list_complete ? null : page.cursor;
     } while (cursor);
