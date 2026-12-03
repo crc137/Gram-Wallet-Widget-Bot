@@ -1,5 +1,4 @@
-// CF_ACCOUNT_ID=... CF_API_TOKEN=... DATABASE_URL=... node migrate.mjs
-import pg from "pg";
+import pg from "pg"
 
 const {CF_ACCOUNT_ID, CF_API_TOKEN, DATABASE_URL, KV_ID = "dd570280157c4036a9c4d3df807f4025"} = process.env;
 const base = `https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/storage/kv/namespaces/${KV_ID}`;
