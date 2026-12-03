@@ -1,4 +1,4 @@
-import pg from "pg";
+import pg from "pg"
 
 export function pgKV(db) {
   return {
@@ -8,7 +8,7 @@ export function pgKV(db) {
     async list({prefix = "", cursor = "", limit = 1000} = {}) {
       const {rows} = await db.query("SELECT key AS name FROM kv WHERE starts_with(key, $1) AND key > $2 AND (expires_at IS NULL OR expires_at > now()) ORDER BY key LIMIT $3", [prefix, cursor, limit]);
       return {keys: rows, list_complete: rows.length < limit, cursor: rows.at(-1)?.name};
-    },
+    }
   };
 }
 
@@ -23,6 +23,6 @@ export function withPgKV(app) {
       const pgEnv = open(env);
       ctx.waitUntil(pgEnv.db.query("DELETE FROM kv WHERE expires_at <= now()"));
       return app.scheduled(event, pgEnv.env, ctx);
-    },
+    }
   };
 }
