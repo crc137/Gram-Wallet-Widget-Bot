@@ -1,6 +1,7 @@
 name = "gram-wallet-widget-bot"
 main = "worker.js"
 compatibility_date = "2026-11-07"
+compatibility_flags = ["nodejs_compat"]
 
 [observability]
 enabled = true
@@ -8,9 +9,9 @@ enabled = true
 [observability.traces]
 enabled = true
 
-[[kv_namespaces]]
-binding = "KV"
-id = "dd570280157c4036a9c4d3df807f4025"
+[[hyperdrive]]
+binding = "HYPERDRIVE"
+id = "<HYPERDRIVE_ID>"
 
 [previews.observability.logs]
 enabled = true

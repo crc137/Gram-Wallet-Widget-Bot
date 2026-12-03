@@ -11,9 +11,10 @@
 */
 
 import { config, t, langOf } from "./confg.js"
+import { withPgKV } from "./pgkv.js"
 const CB = {donate: "d",skip: "s",stars: "st",ton: "tn",card: "cd",check: "ck",cardCheck: "cc",back: "bk"}
 
-export default {
+const app = {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (request.method === "GET" && url.pathname === "/") {return json({ ok: true, service: "gram-wallet-widget-bot" })}
@@ -95,6 +96,8 @@ export default {
   },
   async scheduled(event, env, ctx) {ctx.waitUntil(checkNewRelease(env))}
 };
+
+export default withPgKV(app);
 
 async function handleUpdateOnce(update, env) {
   const id = update?.update_id;
