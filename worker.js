@@ -527,41 +527,31 @@ function adminKeyOk(env, body) {
 async function addScamAddress(env, body) {
   const address = String(body?.address || "").trim();
   const okAdmin = adminKeyOk(env, body);
-  const db = env?.DB;
   if (!okAdmin) return { ok: false, scam: false, error: "forbidden" };
-  if (!db) return { ok: false, scam: false, error: "db missing" };
-  if (!await ensureScamTables(env)) return { ok: false, scam: false, error: "db init failed" };
   if (!address || !addrKeys(address).length) return { ok: false, scam: false, error: "address required" };
   const canon = addrKeys(address).sort()[0];
   const reason = String(body?.reason || body?.comment || "").trim().slice(0, 200);
-  const ts = Date.now();
   try {
-    const existing = await db.prepare("SELECT addr FROM scam_wallets WHERE addr = ?").bind([canon]).first();
-    if (existing) await db.prepare("UPDATE scam_wallets SET blocked_at = ?, reason = ?, updated_at = ? WHERE addr = ?").bind([ts, reason, ts, canon]).run();
-    else await db.prepare("INSERT INTO scam_wallets (addr, votes, blocked_at, reason, updated_at) VALUES (?, ?, ?, ?, ?)").bind([canon, "[]", ts, reason, ts]).run();
     if (env?.KV) {
       for (const key of addrKeys(address)) await env.KV.put(`scam:addr:${key}`, "1");
       await env.KV.put(`scam:beh:${canon}`, "1", { expirationTtl: 3600 });
     }
-  } catch (err) { console.error(JSON.stringify({ scamDbAdd: String(err) })); return { ok: false, scam: false, error: "db write failed" }; }
+  } catch (err) { console.error(JSON.stringify({ scamKvAdd: String(err) })); return { ok: false, scam: false, error: "kv write failed" }; }
   return { ok: true, scam: true, added: true, blocked: true, address: canon, reason };
 }
 
 async function removeScamAddress(env, body) {
   const address = String(body?.address || "").trim();
   const okAdmin = adminKeyOk(env, body);
-  const db = env?.DB;
   if (!okAdmin) return { ok: false, scam: false, error: "forbidden" };
-  if (!db) return { ok: false, scam: false, error: "db missing" };
   if (!address) return { ok: false, scam: false, error: "address required" };
   const canon = addrKeys(address).sort()[0];
   try {
-    await db.prepare("DELETE FROM scam_wallets WHERE addr = ?").bind([canon]).run();
     if (env?.KV) {
       for (const key of addrKeys(address)) await env.KV.delete(`scam:addr:${key}`);
       await env.KV.delete(`scam:beh:${canon}`);
     }
-  } catch (err) { console.error(JSON.stringify({ scamDbRemove: String(err) })); return { ok: false, scam: false, error: "db delete failed" }; }
+  } catch (err) { console.error(JSON.stringify({ scamKvRemove: String(err) })); return { ok: false, scam: false, error: "kv delete failed" }; }
   return { ok: true, scam: false, removed: true, address: canon };
 }
 
