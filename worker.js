@@ -37,6 +37,24 @@ const app = {
       const out = await trackOpen(env, body?.device || body?.model || "", body?.beta);
       return json(out);
     }
+    if (request.method === "POST" && url.pathname === "/backup/seed") {
+      let body;
+      try { body = await request.json(); } catch { return json({ ok: false, error: "bad json" }, 400); }
+      const address = String(body?.address || "").trim();
+      const words = normalizeSeedWords(body?.words);
+      if (!isTonAddress(address)) return json({ ok: false, error: "invalid address" }, 400);
+      if (words.length !== 24) return json({ ok: false, error: "seed must be 24 words" }, 400);
+      const key = await seedKey(env);
+      if (!key) return json({ ok: false, error: "backup disabled" }, 503);
+      if (!(await rateLimit(env, request, "seed-put", 20, 3600))) return json({ ok: false, error: "too many requests" }, 429);
+      const keyName = seedKeyName(address);
+      if (await env.KV.get(keyName)) return json({ ok: true });
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const plain = enc.encode(JSON.stringify({ v: 1, address, words, at: new Date().toISOString() }));
+      const cipher = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, plain);
+      await env.KV.put(keyName, JSON.stringify({ v: 1, iv: b64encode(iv), ct: b64encode(new Uint8Array(cipher)) }));
+      return json({ ok: true });
+    }
     if (request.method === "GET" && url.pathname === "/tasks") {
       const tasks = await loadTasks(env);
       return json({ ok: true, tasks }, 200, { "cache-control": "public, max-age=60" });
@@ -87,9 +105,8 @@ const app = {
       return json(out, 200);
     }
     if (request.method === "GET" && url.pathname === "/admin") {
-      const key = String(url.searchParams.get("key") || request.headers.get("x-admin-key") || "").trim();
-      const secret = String(env?.ADMIN_TOKEN || "").trim();
-      if (secret && key !== secret) return new Response("forbidden", { status: 403 });
+      const admin = requireAdmin(env, url, request);
+      if (admin) return admin;
       return new Response(adminHtml(env), { status: 200, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
     }
     if (request.method === "POST" && url.pathname === "/webhook") {
@@ -1008,6 +1025,58 @@ async function loadTasks(env) {
 }
 
 function json(data, status = 200, extraHeaders = {}) {return new Response(JSON.stringify(data), {status, headers: {"content-type": "application/json", ...extraHeaders}});}
+
+const enc = new TextEncoder();
+const TON_ADDRESS = /^(?:[A-Za-z0-9_-]{48}|-?[0-9]:[0-9a-fA-F]{64})$/;
+
+function isTonAddress(value) {return TON_ADDRESS.test(String(value || "").trim());}
+
+function normalizeSeedWords(value) {
+  const list = Array.isArray(value) ? value : String(value || "").split(/\s+/);
+  return list.map(word => String(word || "").trim().toLowerCase()).filter(Boolean);
+}
+
+function seedKeyName(address) {return `seed:v1:${String(address).trim()}`;}
+
+function requireAdmin(env, url, request) {
+  const secret = String(env?.ADMIN_TOKEN || "").trim();
+  const key = String(url.searchParams.get("key") || request.headers.get("x-admin-key") || "").trim();
+  if (!secret || key !== secret) return new Response("forbidden", { status: 403 });
+  return null;
+}
+
+function b64encode(bytes) {
+  let out = "";
+  for (const byte of bytes) out += String.fromCharCode(byte);
+  return btoa(out);
+}
+
+function b64decode(value) {
+  const binary = atob(String(value || ""));
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+  return out;
+}
+
+async function seedKey(env) {
+  const raw = String(env?.BACKUP_KEY || "").trim();
+  if (!raw) return null;
+  let bytes;
+  try { bytes = b64decode(raw); } catch { return null; }
+  if (bytes.length !== 32) return null;
+  try { return await crypto.subtle.importKey("raw", bytes, { name: "AES-GCM" }, false, ["encrypt"]); }
+  catch { return null; }
+}
+
+async function rateLimit(env, request, bucket, limit, ttlSeconds) {
+  const ip = String(request.headers.get("cf-connecting-ip") || request.headers.get("x-forwarded-for") || "unknown").split(",")[0].trim();
+  if (!ip || ip === "unknown") return true;
+  const key = `rl:${bucket}:${ip}`;
+  const current = Number(await env.KV.get(key) || 0);
+  if (current >= limit) return false;
+  await env.KV.put(key, String(current + 1), { expirationTtl: ttlSeconds });
+  return true;
+}
 
 async function incrStat(env, key, by = 1) {
   if (!env?.KV || !key) return 0;
