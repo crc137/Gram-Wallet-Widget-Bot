@@ -24,6 +24,10 @@ persist = true
 enabled = false
 
 [vars]
+# Secrets to set with `wrangler secret put ...` (do NOT commit values):
+# ADMIN_TOKEN — required; /admin and /backup/seed/* return 403 when it is missing
+# BACKUP_KEY — required; base64 of 32 random bytes, e.g. `openssl rand -base64 32`
+# seed backups are encrypted with AES-GCM using this key
 # ADMIN_TOKEN = "admin-secret-for-scam-add"
 
 [triggers]
